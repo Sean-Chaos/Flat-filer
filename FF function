@@ -1,0 +1,144 @@
+import pandas as pd
+import re
+from string import ascii_uppercase
+
+
+def flat_filer(
+    excel_path: str,
+    first_value_cell: str,
+    id_col_names=None,
+    var_name="period",
+    value_name="amount",
+    drop_zeros=True,
+    output_excel_path="output_flat_file.xlsx",
+):
+    """
+    Read an Excel file, flat-file it using ONE anchor cell (e.g. 'D3'),
+    prune empty headers/columns using that anchor, run a total check,
+    and save the output.
+    """
+
+    # =====================================================
+    # INTERNAL: Excel cell → indices
+    # =====================================================
+    def cell_to_index(cell_ref: str):
+        match = re.match(r"([A-Z]+)([0-9]+)", cell_ref.upper())
+        if not match:
+            raise ValueError(f"Invalid Excel cell reference: {cell_ref}")
+
+        col_letters, row_number = match.groups()
+
+        col = 0
+        for c in col_letters:
+            col = col * 26 + (ascii_uppercase.index(c) + 1)
+        col -= 1
+
+        row = int(row_number) - 1
+        return row, col
+
+    # =====================================================
+    # LOAD EXCEL
+    # =====================================================
+    df = pd.read_excel(excel_path, header=None)
+
+    first_value_row, first_value_col = cell_to_index(first_value_cell)
+
+    # =====================================================
+    # ✅ ANCHOR‑BASED PRUNING (FULL, SYMMETRIC)
+    # =====================================================
+
+    # 1️⃣ Drop header rows where anchor column is NaN
+    header_rows = df.iloc[:first_value_row]
+    header_rows = header_rows[header_rows[first_value_col].notna()]
+
+    # 2️⃣ Drop ID columns (left of anchor) with no data below anchor
+    id_cols = [
+        c for c in df.columns[:first_value_col]
+        if df.iloc[first_value_row:, c].notna().any()
+    ]
+
+    # 3️⃣ Drop value columns (right of anchor) where anchor row is NaN
+    value_cols = [
+        c for c in df.columns[first_value_col:]
+        if pd.notna(df.iloc[first_value_row, c])
+    ]
+
+    # 4️⃣ Rebuild df with pruned structure
+    df = pd.concat(
+        [df[id_cols], df[value_cols]],
+        axis=1
+    )
+
+    # =====================================================
+    # BUILD DATA BLOCK
+    # =====================================================
+    data = df.iloc[first_value_row:].copy()
+
+    # =====================================================
+    # BUILD COLUMN HEADERS (SAFE)
+    # =====================================================
+    header_block = header_rows[value_cols]
+
+    if header_block.shape[0] == 1:
+        value_col_names = header_block.iloc[0].astype(str).tolist()
+    else:
+        value_col_names = (
+            header_block.astype(str)
+            .agg("_".join, axis=0)
+            .str.strip("_")
+            .tolist()
+        )
+
+    data.columns = list(id_cols) + value_col_names
+
+    # =====================================================
+    # NAME ID COLUMNS
+    # =====================================================
+    if id_col_names is None:
+        id_col_names = [f"id_{i+1}" for i in range(len(id_cols))]
+
+    data = data.rename(columns=dict(zip(id_cols, id_col_names)))
+
+    # =====================================================
+    # MELT
+    # =====================================================
+    long_df = data.melt(
+        id_vars=id_col_names,
+        value_vars=value_col_names,
+        var_name=var_name,
+        value_name=value_name,
+    )
+
+    # =====================================================
+    # CLEAN VALUES
+    # =====================================================
+    long_df[value_name] = pd.to_numeric(long_df[value_name], errors="coerce")
+    long_df = long_df.dropna(subset=[value_name])
+
+    if drop_zeros:
+        long_df = long_df[long_df[value_name] != 0]
+
+    # =====================================================
+    # ✅ NUMERIC CHECK (NO TOTAL COLUMN NEEDED)
+    # =====================================================
+    source_sum = (
+        df[value_cols]
+        .apply(pd.to_numeric, errors="coerce")
+        .sum()
+        .sum()
+    )
+
+    flat_file_sum = long_df[value_name].sum()
+
+    print(
+        f"source: {source_sum:,.2f}, "
+        f"flat file: {flat_file_sum:,.2f}, "
+        f"variance: {(source_sum - flat_file_sum):,.2f}"
+    )
+
+    # =====================================================
+    # SAVE OUTPUT
+    # =====================================================
+    long_df.to_excel(output_excel_path, index=False)
+
+    return long_df
